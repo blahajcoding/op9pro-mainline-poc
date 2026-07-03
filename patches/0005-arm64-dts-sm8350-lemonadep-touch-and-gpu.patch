@@ -1,0 +1,129 @@
+diff --git a/arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonadep.dts b/arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonadep.dts
+index 244611cbb..c29a6a4c5 100644
+--- a/arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonadep.dts
++++ b/arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonadep.dts
+@@ -12,6 +12,75 @@
+ / {
+ 	compatible = "oneplus,lemonadep", "qcom,sm8350";
+ 	model = "OnePlus 9 Pro";
++
++	/*
++	 * Touch rails are gpio-enabled fixed rails (stock: enable2v8_gpio=31,
++	 * enable1v8_gpio=197). The pins are driven high via tp_enable_2v8
++	 * pinctrl below, so model them as plain fixed regulators here.
++	 */
++	vreg_tp_2v8: regulator-tp-2v8 {
++		compatible = "regulator-fixed";
++		regulator-name = "vreg_tp_2v8";
++		regulator-min-microvolt = <3008000>;
++		regulator-max-microvolt = <3008000>;
++		regulator-boot-on;
++		regulator-always-on;
++	};
++
++	vreg_tp_1v8: regulator-tp-1v8 {
++		compatible = "regulator-fixed";
++		regulator-name = "vreg_tp_1v8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-boot-on;
++		regulator-always-on;
++	};
++};
++
++/*
++ * HACK(uefifun): i2c4's GENI SE firmware has the FIFO interface disabled
++ * (GENI_IF_DISABLE_RO) and its GPI DMA channels aren't provisioned for us
++ * (CH STOP timeouts) — so the geni controller is unusable in our boot path.
++ * Bit-bang the bus on the same pins instead (the sm8350-mainline devs left
++ * a commented-out sketch of this in the common dtsi).
++ */
++&i2c4 {
++	status = "disabled";
++};
++
++/ {
++	gpio_i2c4: i2c-gpio {
++		compatible = "i2c-gpio";
++		sda-gpios = <&tlmm 20 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&tlmm 21 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		pinctrl-0 = <&tp_i2c_bitbang>, <&tp_enable_2v8>;
++		pinctrl-names = "default";
++
++		touchscreen@4b {
++			compatible = "syna,s3908";
++			reg = <0x4b>;
++
++			interrupts-extended = <&tlmm 23 IRQ_TYPE_LEVEL_LOW>;
++			reset-gpios = <&tlmm 22 GPIO_ACTIVE_LOW>;
++
++			/* Stock: vdd_2v8-supply = pm8350c_l3 @ 3.008 V.
++			 * IO rail: oncell IC sits on the panel; stock panel
++			 * vddio = pm8350c_l12 @ 1.8 V. */
++			vdd-supply = <&pm8350c_l3>;
++			vcc-supply = <&pm8350c_l12>;
++
++			touchscreen-size-x = <1440>;
++			touchscreen-size-y = <3216>;
++
++			pinctrl-0 = <&tp_rst_active>, <&tp_irq_active>;
++			pinctrl-1 = <&tp_rst_suspend>, <&tp_irq_suspend>;
++			pinctrl-names = "default", "sleep";
++		};
++	};
+ };
+ 
+ &display_panel {
+@@ -31,6 +100,13 @@ &qca6490_pd {
+ };
+ 
+ &tlmm {
++	tp_i2c_bitbang: tp-i2c-bitbang-state {
++		pins = "gpio20", "gpio21";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
+ 	tp_enable_2v8: tp-2v8-enable-state {
+ 		pins = "gpio31", "gpio197";
+ 		function = "gpio";
+@@ -46,3 +122,34 @@ tp_rst_suspend: tp-rst-suspend-state {
+ 		bias-pull-down;
+ 	};
+ };
++
++/*
++ * HACK(uefifun): force gadget mode — role switching needs pmic_glink
++ * (aDSP firmware) which we don't run in the initramfs environment.
++ */
++&usb_1_dwc3 {
++	dr_mode = "peripheral";
++};
++
++/*
++ * uefifun: Adreno 660 bringup. Firmware extracted from stock vendor_a
++ * (erofs in super/sda19) to /lib/firmware/qcom/sm8350/lemonade/:
++ * a660_zap.mdt+b0x (split image, mdt_loader), a660_gmu.bin, a660_sqe.fw
++ * (generic qcom/ copies of gmu/sqe also shipped by linux-firmware).
++ */
++&gmu {
++	status = "okay";
++};
++
++&gpu {
++	status = "okay";
++
++	zap-shader {
++		memory-region = <&pil_gpu_mem>;
++		firmware-name = "qcom/sm8350/lemonade/a660_zap.mdt";
++	};
++};
++
++&adreno_smmu {
++	status = "okay";
++};

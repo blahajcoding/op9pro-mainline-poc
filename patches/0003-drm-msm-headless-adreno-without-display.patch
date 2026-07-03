@@ -1,0 +1,81 @@
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 41b13dec9..5ed63027a 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -715,7 +715,14 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
+ 	DBG("Found GPU: %"ADRENO_CHIPID_FMT, ADRENO_CHIPID_ARGS(config.chip_id));
+ 
+ 	priv->is_a2xx = info->family < ADRENO_3XX;
+-	priv->has_cached_coherent =
++	/*
++	 * uefifun: a660 claims CACHED_COHERENT, but with our partial bringup
++	 * (no LLCC activation path verified) CPU reads of GPU-written cached
++	 * BOs see stale lines — visible as streak artifacts when simpledrm
++	 * memcpy-blits the PRIME buffer to the firmware framebuffer. Force
++	 * WC buffers until the coherency path is proven.
++	 */
++	priv->has_cached_coherent = false &&
+ 		!!(info->quirks & ADRENO_QUIRK_HAS_CACHED_COHERENT);
+ 
+ 	gpu = info->init(drm);
+@@ -780,6 +787,21 @@ static int adreno_probe(struct platform_device *pdev)
+ 	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon"))
+ 		adreno_device_register_headless();
+ 
++	/*
++	 * uefifun: no mdss/dpu node is enabled yet (display = efifb via
++	 * simpledrm), so nothing registers the "msm" component master and
++	 * the GPU component never binds. Register the headless master so we
++	 * get a render node for freedreno; drop once dpu/dsi are up.
++	 */
++	{
++		struct device_node *mdss;
++
++		mdss = of_find_compatible_node(NULL, NULL, "qcom,sm8350-mdss");
++		if (!of_device_is_available(mdss))
++			adreno_device_register_headless();
++		of_node_put(mdss);
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index 3f217b578..9f11e3480 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -111,6 +111,24 @@ bool msm_use_mmu(struct drm_device *dev)
+ {
+ 	struct msm_drm_private *priv = dev->dev_private;
+ 
++	struct device_node *gpu_node;
++	bool gpu_has_iommu = false;
++
++	/*
++	 * uefifun: for the headless master (dummy "msm" pdev, no display
++	 * nodes enabled) neither the master nor its parent has an IOMMU,
++	 * and this runs before adreno_bind so priv->gpu_pdev isn't set yet.
++	 * Check the DT: an enabled qcom,adreno node with "iommus" means the
++	 * GPU has its own SMMU — else we fall into the tiny VRAM carveout
++	 * path and die with -ENOSPC.
++	 */
++	gpu_node = of_find_compatible_node(NULL, NULL, "qcom,adreno");
++	if (gpu_node) {
++		gpu_has_iommu = of_device_is_available(gpu_node) &&
++				of_property_present(gpu_node, "iommus");
++		of_node_put(gpu_node);
++	}
++
+ 	/*
+ 	 * a2xx comes with its own MMU
+ 	 * On other platforms IOMMU can be declared specified either for the
+@@ -118,7 +136,8 @@ bool msm_use_mmu(struct drm_device *dev)
+ 	 */
+ 	return priv->is_a2xx ||
+ 		device_iommu_mapped(dev->dev) ||
+-		device_iommu_mapped(dev->dev->parent);
++		device_iommu_mapped(dev->dev->parent) ||
++		gpu_has_iommu;
+ }
+ 
+ static int msm_init_vram(struct drm_device *dev)

@@ -1,0 +1,29 @@
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm8350.c b/drivers/pinctrl/qcom/pinctrl-sm8350.c
+index ac7f2820f..21c3ddcd8 100644
+--- a/drivers/pinctrl/qcom/pinctrl-sm8350.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8350.c
+@@ -38,6 +38,8 @@
+ 		.mux_bit = 2,			\
+ 		.pull_bit = 0,			\
+ 		.drv_bit = 6,			\
++		.egpio_enable = 12,		\
++		.egpio_present = 11,		\
+ 		.oe_bit = 9,			\
+ 		.in_bit = 0,			\
+ 		.out_bit = 1,			\
+@@ -1624,6 +1626,15 @@ static const struct msm_pinctrl_soc_data sm8350_tlmm = {
+ 	.ngpios = 204,
+ 	.wakeirq_map = sm8350_pdc_map,
+ 	.nwakeirq_map = ARRAY_SIZE(sm8350_pdc_map),
++	/*
++	 * uefifun: enable egpio claiming (bits verified on lemonadep hw:
++	 * gpio197 ctl has egpio_present=bit11). No "egpio" function entries
++	 * needed — selecting any TLMM function (e.g. "gpio") on an
++	 * egpio-present pad now claims it for the apps processor, same as
++	 * sm8450. Without this, island-owned pads silently ignore TLMM
++	 * output (touch 1v8 enable on gpio197 never asserts).
++	 */
++	.egpio_func = 9,
+ };
+ 
+ static int sm8350_tlmm_probe(struct platform_device *pdev)

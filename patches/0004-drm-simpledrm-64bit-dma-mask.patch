@@ -1,0 +1,28 @@
+diff --git a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
+index 5fefc895b..617bee4a7 100644
+--- a/drivers/gpu/drm/tiny/simpledrm.c
++++ b/drivers/gpu/drm/tiny/simpledrm.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/clk.h>
++#include <linux/dma-mapping.h>
+ #include <linux/of_clk.h>
+ #include <linux/minmax.h>
+ #include <linux/of_address.h>
+@@ -975,6 +976,15 @@ static int simpledrm_probe(struct platform_device *pdev)
+ 	unsigned int color_mode;
+ 	int ret;
+ 
++	/*
++	 * uefifun: PRIME-imported render buffers (GPU renders on msm, we
++	 * scan out here) can live above 4 GiB; with the default 32-bit
++	 * platform DMA mask every import bounces through swiotlb, which
++	 * fills up and corrupts frames. We only ever CPU-copy into the
++	 * firmware framebuffer, so a wide mask is safe.
++	 */
++	dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
++
+ 	sdev = simpledrm_device_create(&simpledrm_driver, pdev);
+ 	if (IS_ERR(sdev))
+ 		return PTR_ERR(sdev);

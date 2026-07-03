@@ -1,0 +1,12 @@
+[Unit]
+Description=Stability workarounds: no CPU power-collapse idle, capped cpufreq (freeze bisect)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpuidle/state1/disable; do echo 1 > $f; done'
+ExecStart=/bin/sh -c 'echo 1401600 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq'
+ExecStart=/bin/sh -c 'echo 1881600 > /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq'
+ExecStart=/bin/sh -c 'echo 2035200 > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq'
+
+[Install]
+WantedBy=multi-user.target

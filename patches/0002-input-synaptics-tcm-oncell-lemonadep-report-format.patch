@@ -1,0 +1,180 @@
+diff --git a/drivers/input/touchscreen/synaptics_tcm_oncell.c b/drivers/input/touchscreen/synaptics_tcm_oncell.c
+index 25ed1ab13..3d7d8de34 100644
+--- a/drivers/input/touchscreen/synaptics_tcm_oncell.c
++++ b/drivers/input/touchscreen/synaptics_tcm_oncell.c
+@@ -54,6 +54,7 @@
+  * also used to determine when the firmware has finished booting.
+  */
+ #define TCM_GET_APPLICATION_INFO		0x20
++#define TCM_GET_TOUCH_REPORT_CONFIG		0x21
+ 
+ #define MODE_APPLICATION			0x01
+ 
+@@ -269,19 +270,30 @@ static void tcm_input_close(struct input_dev *dev)
+  * use it to parse the reports dynamically.
+  */
+ 
++/*
++ * lemonadep (S3908, OnePlus 9 Pro) report layout, reverse-engineered from
++ * live reports (the fw predates the kebab layout above):
++ *
++ *   7-byte prefix (FPS, 0D buttons, gesture, padding)
++ *   then one 12-byte object entry per finger:
++ *     [0]     idx : 4, classification : 4  (0x10 = finger, slot 0)
++ *     [1..2]  x le16 (0..1439)
++ *     [3..4]  y le16 (0..3215)
++ *     [5]     z
++ *     [6..7]  major width le16
++ *     [8..9]  minor width le16
++ *     [10..11] unknown (decays with motion)
++ */
++#define TCM_REPORT_PREFIX_LEN	7
++
+ struct tcm_report_point {
+-	u8 unknown;
+-	u8 buttons;
+-	__le32 point; /* idx : 4, class : 4, x : 12, y : 12 */
+-	// u8 idx : 4;
+-	// u8 classification : 4;
+-	// u16 x : 12;
+-	// u16 y : 12;
++	u8 idx_class; /* idx : 4, classification : 4 */
++	__le16 x;
++	__le16 y;
+ 	u8 z;
+-	u8 width_x;
+-	u8 width_y;
+-	u8 tx;
+-	u8 rx;
++	__le16 major;
++	__le16 minor;
++	__le16 unknown;
+ } __packed;
+ 
+ static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t len)
+@@ -295,29 +307,37 @@ static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t
+ 	len -= sizeof(struct tcm_message_header);
+ 
+ 	dev_dbg(&tcm->client->dev, "touch report len %zu\n", len);
+-	if ((len - 3) % sizeof(*point))
+-		dev_err(&tcm->client->dev, "invalid touch report length\n");
++	if (len < TCM_REPORT_PREFIX_LEN ||
++	    (len - TCM_REPORT_PREFIX_LEN) % sizeof(*point)) {
++		dev_err_once(&tcm->client->dev,
++			     "invalid touch report length %zu\n", len);
++		return 0;
++	}
+ 
+-	buf++; /* Skip the FPS report */
++	buf += TCM_REPORT_PREFIX_LEN; /* FPS, 0D buttons, gesture, padding */
+ 
+ 	/* We don't need to report releases because we have INPUT_MT_DROP_UNUSED */
+-	for (int i = 0; i < (len - 1) / sizeof(*point); i++) {
+-		u8 major_width, minor_width;
++	for (int i = 0; i < (len - TCM_REPORT_PREFIX_LEN) / sizeof(*point); i++) {
++		u16 major_width, minor_width;
+ 		u16 idx, x, y;
+-		u32 _point;
+ 
+ 		point = (struct tcm_report_point *)buf;
+-		_point = le32_to_cpu(point->point);
+ 
+-		minor_width = point->width_x;
+-		major_width = point->width_y;
++		minor_width = le16_to_cpu(point->minor);
++		major_width = le16_to_cpu(point->major);
+ 
+ 		if (minor_width > major_width)
+ 			swap(major_width, minor_width);
+ 
+-		idx = _point & 0xf;
+-		x = (_point >> 8) & 0xfff;
+-		y = (_point >> 20) & 0xfff;
++		idx = point->idx_class & 0xf;
++		x = le16_to_cpu(point->x);
++		y = le16_to_cpu(point->y);
++
++		/* Object classification 0 = no object */
++		if (!(point->idx_class >> 4)) {
++			buf += sizeof(*point);
++			continue;
++		}
+ 
+ 		dev_dbg(&tcm->client->dev, "touch report: idx %u x %u y %u\n",
+ 			idx, x, y);
+@@ -340,6 +360,11 @@ static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t
+ 	return 0;
+ }
+ 
++/* DEBUG(uefifun): see tcm_report_irq */
++static int debug_dump;
++module_param(debug_dump, int, 0644);
++MODULE_PARM_DESC(debug_dump, "hexdump the next N raw TCM reports");
++
+ static irqreturn_t tcm_report_irq(int irq, void *data)
+ {
+ 	struct tcm_data *tcm = data;
+@@ -355,6 +380,20 @@ static irqreturn_t tcm_report_irq(int irq, void *data)
+ 		return IRQ_HANDLED;
+ 	}
+ 
++	/* DEBUG(uefifun): runtime report dump — echo N to
++	 * /sys/module/synaptics_tcm_oncell/parameters/debug_dump to hexdump
++	 * the next N raw reports (any code). For chasing the touch-goes-dead
++	 * issue without rebooting. */
++	if (debug_dump > 0) {
++		print_hex_dump(KERN_INFO, "tcm report: ",
++			       DUMP_PREFIX_OFFSET, 16, 1, buf,
++			       min(sizeof(buf),
++				   (size_t)le32_to_cpu(header->length) +
++					   sizeof(*header)),
++			       true);
++		debug_dump--;
++	}
++
+ 	switch (header->code) {
+ 	case REPORT_OK:
+ 	case REPORT_IDENTIFY:
+@@ -365,15 +404,16 @@ static irqreturn_t tcm_report_irq(int irq, void *data)
+ 	case REPORT_TOUCH_HOLD:
+ 		break;
+ 	default:
+-		dev_dbg(&tcm->client->dev, "Ignoring report %#x\n", header->code);
++		/* DEBUG(uefifun): visible — if the chip wedges into another
++		 * report mode we want to know the code, not silence. */
++		dev_info_ratelimited(&tcm->client->dev,
++				     "Ignoring report %#x\n", header->code);
+ 		return IRQ_HANDLED;
+ 	}
+ 
+ 	len = le32_to_cpu(header->length);
+ 
+ 	dev_dbg(&tcm->client->dev, "report %#x len %u\n", header->code, len);
+-	print_hex_dump_bytes("report: ", DUMP_PREFIX_OFFSET, buf,
+-			     min(sizeof(buf), len + sizeof(*header)));
+ 
+ 	if (len > sizeof(buf) - sizeof(*header)) {
+ 		dev_err(&tcm->client->dev, "report too long\n");
+@@ -437,6 +477,22 @@ static int tcm_hw_init(struct tcm_data *tcm, u16 *max_x, u16 *max_y)
+ 	*max_x = le16_to_cpu(app_info.max_x);
+ 	*max_y = le16_to_cpu(app_info.max_y);
+ 
++	/* DEBUG(uefifun): dump the active touch report config so we can
++	 * parse lemonadep's 19-byte reports. Remove once decoded. */
++	{
++		u8 cfg[64] = { 0 };
++
++		ret = tcm_read_message(tcm, TCM_GET_TOUCH_REPORT_CONFIG,
++				       cfg, sizeof(cfg));
++		if (ret)
++			dev_info(&tcm->client->dev,
++				 "report config read failed: %d\n", ret);
++		else
++			print_hex_dump(KERN_INFO, "tcm report cfg: ",
++				       DUMP_PREFIX_OFFSET, 16, 1, cfg,
++				       sizeof(cfg), true);
++	}
++
+ 	return 0;
+ }
+ 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Kick USB gadget after UEFI handoff, configure usb0
+DefaultDependencies=no
+After=sysinit.target
+Before=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 2; echo disconnect > /sys/class/udc/a600000.usb/soft_connect; sleep 1; echo connect > /sys/class/udc/a600000.usb/soft_connect; sleep 2; ip addr add 172.16.42.1/24 dev usb0 2>/dev/null; ip link set usb0 up'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
