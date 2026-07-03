@@ -1,0 +1,165 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 4d20855..76c6308 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -7,7 +7,7 @@ _StackBase:
+   .quad FD_BASE         /* Text Offset */
+ 
+ _StackSize:
+-  .quad FD_SIZE         /* Image Size */
++  .quad TOTAL_SIZE      /* Image Size — must cover BootShim + FD + DOOM */
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
+@@ -21,7 +21,7 @@ _Start:
+   ldr   x5, =FD_BASE
+   cmp   x4, x5
+   beq   _Entry
+-  ldr   x6,  =FD_SIZE
++  ldr   x6, =FD_SIZE
+ 
+ _CopyLoop:
+   ldp   x2, x3, [x4], #16
+@@ -30,6 +30,18 @@ _CopyLoop:
+   b.ne  _CopyLoop
+   ldr   x5, =FD_BASE
+ 
++  /* After the FD copy, x4 points to the DOOM payload (right after FD data).
++     Copy DOOM_SIZE bytes from [x4] to DOOM_DEST (e.g. 0xA0000000). */
++  ldr   x6, =DOOM_SIZE
++  cbz   x6, _Entry
++  ldr   x8, =DOOM_DEST
++
++_DoomCopyLoop:
++  ldp   x2, x3, [x4], #16
++  stp   x2, x3, [x8], #16
++  subs  x6, x6, #16
++  b.ne  _DoomCopyLoop
++
+ _Entry:
+   br    x5
+ 
+diff --git a/BootShim/Makefile b/BootShim/Makefile
+index 1aa5912..f074421 100644
+--- a/BootShim/Makefile
++++ b/BootShim/Makefile
+@@ -4,12 +4,16 @@ CC                = clang
+ CFLAGS            = --target=$(TARGET)
+ OBJCOPY           = llvm-objcopy
+ 
++DOOM_SIZE        ?= 0
++DOOM_DEST        ?= 0
++TOTAL_SIZE       ?= 0x210000
++
+ all: BootShim.elf BootShim.bin
+ 
+ BootShim.bin: BootShim.elf
+ 	$(OBJCOPY) -O binary $< $@
+ 
+ BootShim.elf: BootShim.S
+-	$(CC) ${CFLAGS} -c $< -o $@ -DREQUIRES_KERNEL_HEADER=$(REQUIRES_KERNEL_HEADER) -DFD_BASE=$(FD_BASE) -DFD_SIZE=$(FD_SIZE)
++	$(CC) ${CFLAGS} -c $< -o $@ -DREQUIRES_KERNEL_HEADER=$(REQUIRES_KERNEL_HEADER) -DFD_BASE=$(FD_BASE) -DFD_SIZE=$(FD_SIZE) -DDOOM_SIZE=$(DOOM_SIZE) -DDOOM_DEST=$(DOOM_DEST) -DTOTAL_SIZE=$(TOTAL_SIZE)
+ 
+ BootShim.S:
+diff --git a/build_uefi.py b/build_uefi.py
+index 665af0f..bd517e3 100755
+--- a/build_uefi.py
++++ b/build_uefi.py
+@@ -45,6 +45,7 @@ class BuildContext:
+     build_mode:        str
+     enable_secureboot: bool
+     cleanup:           bool
++    doom_path:         str | None = None
+ 
+ def setup_logger ():
+     global logger
+@@ -78,6 +79,7 @@ def parse_arguments () -> BuildContext:
+     parser.add_argument ("-r", "--release",           type=str, default="RELEASE", choices=["RELEASE", "DEBUG"], help="Defines the Model Type of the Selected Target Device.")
+     parser.add_argument ("-s", "--enable-secureboot", action="store_true",                                       help="Enables Secure Boot.")
+     parser.add_argument ("-c", "--clean",             action="store_true",                                       help="Removes Old Build Files and Starts a Clean Build.")
++    parser.add_argument ("--doom-path",              type=str, default=None,                                    help="Path to DOOM EFI binary to embed in boot image payload.")
+ 
+     # Parse Script Arguments
+     args = parser.parse_args ()
+@@ -88,7 +90,8 @@ def parse_arguments () -> BuildContext:
+         device_model      = args.model,
+         build_mode        = args.release,
+         enable_secureboot = args.enable_secureboot,
+-        cleanup           = args.clean
++        cleanup           = args.clean,
++        doom_path         = args.doom_path
+     )
+ 
+ def get_device_package_path (device: str) -> Path | None:
+@@ -164,16 +167,39 @@ def handle_git_patch (submodule_path: Path, patch_name: str, remove: bool) -> bo
+     # Apply Path
+     return subprocess.run (["git", "apply", absolute_patch_path], cwd=submodule_path).returncode == 0
+ 
+-def compile_boot_shim (boot_shim_config: list, uefi_fd_config: list) -> bool:
+-    # Set Compile Command
++def compile_boot_shim (boot_shim_config: list, uefi_fd_config: list, doom_size: int = 0, doom_dest: int = 0xA0000000) -> bool:
++    # First pass — compile with a placeholder TOTAL_SIZE to get the binary.
++    placeholder_size = uefi_fd_config['fd_size'] + doom_size + 0x100
+     cmd = [
+         "make",
+         f"REQUIRES_KERNEL_HEADER={int (boot_shim_config['requires_kernel_header'])}",
+         f"FD_BASE={hex (uefi_fd_config['fd_base'])}",
+-        f"FD_SIZE={hex (uefi_fd_config['fd_size'])}"
++        f"FD_SIZE={hex (uefi_fd_config['fd_size'])}",
++        f"DOOM_SIZE={hex (doom_size)}",
++        f"DOOM_DEST={hex (doom_dest)}",
++        f"TOTAL_SIZE={hex (placeholder_size)}"
+     ]
++    if subprocess.run (cmd, cwd=BOOT_SHIM_PATH).returncode != 0:
++        return False
+ 
+-    # Compile Boot Shim
++    # Read the actual BootShim binary size so we can set image_size exactly.
++    boot_shim_payload_path = BOOT_SHIM_PATH / "BootShim.bin"
++    actual_boot_shim_size = boot_shim_payload_path.stat ().st_size
++    exact_total_size = actual_boot_shim_size + uefi_fd_config['fd_size'] + doom_size
++
++    if exact_total_size == placeholder_size:
++        return True  # already correct, no recompile needed
++
++    # Second pass — force recompile with exact TOTAL_SIZE.
++    logger.info (f"Recompiling BootShim with exact image_size=0x{exact_total_size:x} "
++                 f"(BootShim={actual_boot_shim_size}B + FD=0x{uefi_fd_config['fd_size']:x} + DOOM=0x{doom_size:x})")
++    # Remove the .elf so Make is forced to recompile.
++    (BOOT_SHIM_PATH / "BootShim.elf").unlink (missing_ok=True)
++    # Update the TOTAL_SIZE argument.
++    for i, arg in enumerate (cmd):
++        if arg.startswith ("TOTAL_SIZE="):
++            cmd[i] = f"TOTAL_SIZE={hex (exact_total_size)}"
++            break
+     return subprocess.run (cmd, cwd=BOOT_SHIM_PATH).returncode == 0
+ 
+ def prepare_uefi_environment (script_path: Path, build_mode: str) -> bool:
+@@ -223,6 +249,8 @@ def create_android_boot_img (image_config: list, ctx: BuildContext) -> bool:
+             # Append Device UEFI FD
+             with open (uefi_fd_path, 'rb') as device_uefi_fd_file:
+                 shutil.copyfileobj (device_uefi_fd_file, combined_fd_file)
++
++
+     except Exception as e:
+         logger.error (f"Failed to Create Combined UEFI FD File! Error = {e}")
+         return False
+@@ -289,6 +317,7 @@ def create_android_boot_img (image_config: list, ctx: BuildContext) -> bool:
+         logger.error (f"Unknown DTB Location = \"{dtb_location}\"!")
+         return False
+ 
++    # Ramdisk is always the stock dummy — DOOM is loaded from UFS by PlatformBootManager.
+     # Set mkbootimg Command
+     cmd = [
+         sys.executable, "Resources/Scripts/mkbootimg.py",
+@@ -383,8 +412,8 @@ def main ():
+     for patch_name in ["Auth-Service.patch", "Timer.patch", "Usb-Bus.patch"]:
+         handle_git_patch (MU_BASECORE_PATH, patch_name, True)
+ 
+-    # Compile Boot Shim
+-    if not compile_boot_shim (device_data["boot_shim"], device_data["uefi_fd"]):
++    # Compile Boot Shim (DOOM_SIZE=0 — DOOM delivered via ramdisk)
++    if not compile_boot_shim (device_data["boot_shim"], device_data["uefi_fd"], doom_size=0):
+         sys.exit (1)
+ 
+     # Prepare UEFI Environment

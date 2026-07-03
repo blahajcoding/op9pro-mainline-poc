@@ -82,6 +82,10 @@ for p in /path/to/patches/*.patch; do git apply "$p"; done
 
 The `drm/msm` headless work (0003) is the other genuinely novel bit: mainline `msm` assumes a display controller registers the component master. With only the GPU enabled and the firmware framebuffer driving the panel, nothing did — so the Adreno component bound but never came up. The patch registers a headless master when no MDSS node is live, and teaches `msm_use_mmu()` to consult the GPU's own DT `iommus` instead of falling into the tiny VRAM-carveout path (which died with `-ENOSPC`).
 
+## UEFI firmware
+
+The firmware half — patches + a new device package for [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) that boot a mainline kernel off the UFS ESP — lives in [`uefi/`](uefi/). See [`uefi/README.md`](uefi/README.md). (No proprietary Qualcomm blobs; the device package ships with `Binaries/` holes you fill from your own firmware dump.)
+
 ## Scripts
 
 Phone-side helpers used during bring-up (`scripts/`):

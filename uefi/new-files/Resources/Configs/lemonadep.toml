@@ -1,0 +1,24 @@
+#
+# Boot Shim Configs
+#
+[boot_shim]
+requires_kernel_header = true
+
+#
+# UEFI FD Configs
+#
+# TODO(lemonadep): fd_base/fd_size must match the "UEFI FD" region in the 9 Pro's
+# uefiplat.cfg [MemoryMap]. Values below are inherited from lemonade (OP9) and are
+# very likely identical on SM8350, but confirm from the dump. fd_blocks = fd_size / 0x1000.
+#
+[uefi_fd]
+fd_base = 0x9FC00000
+fd_size = 0x300000
+
+#
+# Android Boot Image Configs
+#
+[boot_image]
+kernel_compression = "gzip"
+dtb_location       = "kernel"
+header_version     = 3

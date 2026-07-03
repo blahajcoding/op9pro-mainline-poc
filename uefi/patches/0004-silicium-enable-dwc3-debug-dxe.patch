@@ -1,0 +1,16 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc
+index 056b018..1f04a30 100644
+--- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc
++++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc
+@@ -464,6 +464,11 @@
+   #
+   SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf
+ 
++  #
++  # DWC3 Debug
++  #
++  SiliciumPkg/Drivers/Dwc3DebugDxe/Dwc3DebugDxe.inf
++
+   #
+   # ACPI
+   #

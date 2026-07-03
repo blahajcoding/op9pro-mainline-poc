@@ -1,0 +1,91 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c
+index deb5647..9aa5f21 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ArchSec.c
+@@ -5,37 +5,80 @@
+ 
+ #include <Library/PrintLib.h>
+ #include <Library/SerialPortLib.h>
++#include <Library/ArmLib.h>
+ 
+ #include "Sec.h"
+ 
++STATIC
++UINT64
++ReadEsr (
++  VOID
++  )
++{
++  if (ArmReadCurrentEL () == AARCH64_EL2) {
++    UINT64 Val;
++    __asm__ volatile ("mrs %0, esr_el2" : "=r" (Val));
++    return Val;
++  } else {
++    UINT64 Val;
++    __asm__ volatile ("mrs %0, esr_el1" : "=r" (Val));
++    return Val;
++  }
++}
++
++STATIC
++UINT64
++ReadFar (
++  VOID
++  )
++{
++  if (ArmReadCurrentEL () == AARCH64_EL2) {
++    UINT64 Val;
++    __asm__ volatile ("mrs %0, far_el2" : "=r" (Val));
++    return Val;
++  } else {
++    UINT64 Val;
++    __asm__ volatile ("mrs %0, far_el1" : "=r" (Val));
++    return Val;
++  }
++}
++
+ VOID
+ SecCommonExceptionEntry (
+   IN UINT32 Type,
+   IN UINTN  LR)
+ {
+-  CHAR8 Buffer[100];
++  CHAR8 Buffer[128];
+   UINTN CharCount;
+ 
++  UINT64 ESR = 0;
++  UINT64 FAR = 0;
++
++  if (Type == EXCEPT_AARCH64_SYNCHRONOUS_EXCEPTIONS) {
++    ESR = ReadEsr ();
++    FAR = ReadFar ();
++  }
++
+   // Set Exception Message
+   switch (Type) {
+     case EXCEPT_AARCH64_SYNCHRONOUS_EXCEPTIONS:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Synchronous Exception at 0x%llx\n", LR);
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Sync 0x%llx ESR 0x%llx FAR 0x%llx\n", LR, ESR, FAR);
+       break;
+ 
+     case EXCEPT_AARCH64_IRQ:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "IRQ Exception at 0x%llx\n", LR);
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "IRQ at 0x%llx\n", LR);
+       break;
+ 
+     case EXCEPT_AARCH64_FIQ:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "FIQ Exception at 0x%llx\n", LR);
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "FIQ at 0x%llx\n", LR);
+       break;
+ 
+     case EXCEPT_AARCH64_SERROR:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "SError/Abort Exception at 0x%llx\n", LR);
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "SError at 0x%llx\n", LR);
+       break;
+ 
+     default:
+-      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Unknown Exception at 0x%llx\n", LR);
++      CharCount = AsciiSPrint (Buffer, sizeof (Buffer), "Unknown at 0x%llx\n", LR);
+       break;
+   }
+ 

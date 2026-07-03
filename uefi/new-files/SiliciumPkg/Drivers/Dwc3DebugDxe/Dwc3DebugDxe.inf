@@ -1,0 +1,25 @@
+[Defines]
+  INF_VERSION                    = 0x0001001D
+  BASE_NAME                      = Dwc3DebugDxe
+  FILE_GUID                      = A1B2C3D4-5678-90AB-CDEF-1234567890AB
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = Dwc3DebugDxeEntryPoint
+
+[Sources]
+  Dwc3DebugDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  DebugLib
+  CacheMaintenanceLib
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid
+
+[Depex]
+  gEfiGraphicsOutputProtocolGuid

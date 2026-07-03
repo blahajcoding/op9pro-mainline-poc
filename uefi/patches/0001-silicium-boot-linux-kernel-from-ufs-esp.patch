@@ -1,0 +1,323 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManager.c b/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+index 5a7f12d..e30b8da 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+@@ -7,6 +7,7 @@
+ 
+ #include <Library/PcdLib.h>
+ #include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
+ #include <Library/AcpiTableUpdateLib.h>
+ #include <Library/PlatformBootManagerLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
+@@ -17,6 +18,15 @@
+ #include <Library/BootGraphicsLib.h>
+ #include <Library/BootGraphics.h>
+ #include <Library/PrintLib.h>
++#include <Library/BaseMemoryLib.h>
++
++#include <Protocol/FirmwareVolume2.h>
++#include <Protocol/LoadedImage.h>
++#include <Protocol/SimpleFileSystem.h>
++
++#include <Guid/FileInfo.h>
++
++#include <IndustryStandard/PeImage.h>
+ 
+ #include <Configuration/BootDevices.h>
+ 
+@@ -139,6 +149,261 @@ SetMaxConsoleMode (
+   *ScreenHeight = Rows[1] * EFI_GLYPH_HEIGHT;
+ }
+ 
++STATIC
++VOID
++LaunchDoomFromRam (
++  VOID
++  )
++{
++  //
++  // Memory scan skipped — no ramdisk injected on this platform.
++  // DOOM is delivered via fastboot boot ramdisk or FV.
++  //
++  DEBUG ((EFI_D_INFO, "%a: No ramdisk DOOM — skipping\n", __FUNCTION__));
++}
++
++//
++// Linux kernel command line. EFI stub reads it from LoadOptions.
++// dtb= needs CONFIG_EFI_ARMSTUB_DTB_LOADER, path is on the same volume.
++//
++STATIC CHAR16 mLinuxCmdline[] =
++  L"dtb=\\EFI\\LINUX\\lemonadep.dtb pd_ignore_unused clk_ignore_unused efi=novamap console=ttyGS0 console=tty0 "
++  L"arm-smmu.disable_bypass=0 fw_devlink=permissive pmos_root=/dev/sda20";
++
++STATIC
++VOID
++LaunchLinuxFromUfs (
++  VOID
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Sfs;
++  EFI_FILE_PROTOCOL               *RootDir;
++  EFI_FILE_HANDLE                  FileHandle;
++  EFI_HANDLE                      *HandleBuffer;
++  UINTN                            HandleCount;
++  EFI_DEVICE_PATH_PROTOCOL        *KernelDevicePath;
++  EFI_HANDLE                       ImageHandle;
++  EFI_LOADED_IMAGE_PROTOCOL       *LoadedImage;
++
++  //
++  // At AfterConsole time storage is not connected yet — FAT SimpleFileSystem
++  // handles only appear after ConnectAll (normally done by the boot policy).
++  //
++  EfiBootManagerConnectAll ();
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &HandleBuffer);
++  if (EFI_ERROR (Status) || HandleCount == 0) {
++    DEBUG ((EFI_D_ERROR, "%a: No SimpleFileSystem handles found (%r)\n", __FUNCTION__, Status));
++    return;
++  }
++
++  for (UINTN i = 0; i < HandleCount; i++) {
++    Status = gBS->HandleProtocol (HandleBuffer[i], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs);
++    if (EFI_ERROR (Status)) continue;
++
++    Status = Sfs->OpenVolume (Sfs, &RootDir);
++    if (EFI_ERROR (Status)) continue;
++
++    // Probe for kernel presence
++    Status = RootDir->Open (RootDir, &FileHandle, L"\\EFI\\LINUX\\Image", EFI_FILE_MODE_READ, 0);
++    RootDir->Close (RootDir);
++    if (EFI_ERROR (Status)) continue;
++    FileHandle->Close (FileHandle);
++
++    // Load via device path so LoadedImage->DeviceHandle points at this
++    // volume — the EFI stub resolves dtb= relative to it.
++    KernelDevicePath = FileDevicePath (HandleBuffer[i], L"\\EFI\\LINUX\\Image");
++    if (KernelDevicePath == NULL) continue;
++
++    Status = gBS->LoadImage (FALSE, gImageHandle, KernelDevicePath, NULL, 0, &ImageHandle);
++    FreePool (KernelDevicePath);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_ERROR, "%a: LoadImage failed: %r\n", __FUNCTION__, Status));
++      continue;
++    }
++
++    Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&LoadedImage);
++    if (!EFI_ERROR (Status)) {
++      LoadedImage->LoadOptions     = mLinuxCmdline;
++      LoadedImage->LoadOptionsSize = sizeof (mLinuxCmdline);
++    }
++
++    DEBUG ((EFI_D_INFO, "%a: Launching Linux from UFS...\n", __FUNCTION__));
++    gBS->StartImage (ImageHandle, NULL, NULL);
++
++    // Only reached on failure
++    DEBUG ((EFI_D_ERROR, "%a: StartImage returned\n", __FUNCTION__));
++  }
++
++  FreePool (HandleBuffer);
++}
++
++STATIC
++VOID
++LaunchDoomFromUfs (
++  VOID
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Sfs;
++  EFI_FILE_PROTOCOL               *RootDir;
++  EFI_FILE_HANDLE                  FileHandle;
++  EFI_FILE_INFO                   *FileInfo;
++  UINTN                            FileInfoSize;
++  UINTN                            BufferSize;
++  EFI_HANDLE                      *HandleBuffer;
++  UINTN                            HandleCount;
++  VOID                            *Buffer;
++  EFI_HANDLE                       ImageHandle;
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &HandleBuffer);
++  if (EFI_ERROR (Status) || HandleCount == 0) {
++    DEBUG ((EFI_D_INFO, "%a: No SimpleFileSystem handles found (%r)\n", __FUNCTION__, Status));
++    return;
++  }
++
++  for (UINTN i = 0; i < HandleCount; i++) {
++    Status = gBS->HandleProtocol (HandleBuffer[i], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs);
++    if (EFI_ERROR (Status)) continue;
++
++    Status = Sfs->OpenVolume (Sfs, &RootDir);
++    if (EFI_ERROR (Status)) continue;
++
++    Status = RootDir->Open (RootDir, &FileHandle, L"\\EFI\\DOOM\\BOOTAA64.EFI", EFI_FILE_MODE_READ, 0);
++    if (EFI_ERROR (Status)) {
++      RootDir->Close (RootDir);
++      continue;
++    }
++
++    FileInfoSize = 0;
++    Status = FileHandle->GetInfo (FileHandle, &gEfiFileInfoGuid, &FileInfoSize, NULL);
++    if (Status != EFI_BUFFER_TOO_SMALL) {
++      FileHandle->Close (FileHandle);
++      RootDir->Close (RootDir);
++      continue;
++    }
++
++    FileInfo = AllocatePool (FileInfoSize);
++    if (FileInfo == NULL) {
++      FileHandle->Close (FileHandle);
++      RootDir->Close (RootDir);
++      continue;
++    }
++
++    Status = FileHandle->GetInfo (FileHandle, &gEfiFileInfoGuid, &FileInfoSize, FileInfo);
++    if (EFI_ERROR (Status)) {
++      FreePool (FileInfo);
++      FileHandle->Close (FileHandle);
++      RootDir->Close (RootDir);
++      continue;
++    }
++
++    BufferSize = (UINTN) FileInfo->FileSize;
++    Buffer = AllocatePool (BufferSize);
++    if (Buffer == NULL) {
++      FreePool (FileInfo);
++      FileHandle->Close (FileHandle);
++      RootDir->Close (RootDir);
++      continue;
++    }
++
++    Status = FileHandle->Read (FileHandle, &BufferSize, Buffer);
++    FreePool (FileInfo);
++    FileHandle->Close (FileHandle);
++    RootDir->Close (RootDir);
++
++    if (EFI_ERROR (Status)) {
++      FreePool (Buffer);
++      continue;
++    }
++
++    DEBUG ((EFI_D_INFO, "%a: Found DOOM on handle %d, size 0x%lx\n", __FUNCTION__, i, (UINT64) BufferSize));
++
++    Status = gBS->LoadImage (FALSE, gImageHandle, NULL, Buffer, BufferSize, &ImageHandle);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_ERROR, "%a: LoadImage failed: %r\n", __FUNCTION__, Status));
++      FreePool (Buffer);
++      continue;
++    }
++
++    DEBUG ((EFI_D_INFO, "%a: Launching DOOM from UFS...\n", __FUNCTION__));
++    gBS->StartImage (ImageHandle, NULL, NULL);
++
++    FreePool (Buffer);
++    FreePool (HandleBuffer);
++    return;
++  }
++
++  FreePool (HandleBuffer);
++  DEBUG ((EFI_D_INFO, "%a: DOOM not found on any volume\n", __FUNCTION__));
++}
++
++STATIC
++VOID
++LaunchDoomIfPresent (
++  VOID
++  )
++{
++  EFI_STATUS                         Status;
++  EFI_LOADED_IMAGE_PROTOCOL         *LoadedImage;
++  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH  FileNode;
++  EFI_HANDLE                         ImageHandle;
++  EFI_DEVICE_PATH_PROTOCOL          *DevicePath;
++  EFI_FIRMWARE_VOLUME2_PROTOCOL     *FvProtocol;
++  UINT32                             AuthenticationStatus;
++  VOID                              *Buffer = NULL;
++  UINTN                              BufferSize;
++  EFI_GUID                           DoomFileGuid = { 0x51D0A624, 0x7C9E, 0x4B77, { 0xBF, 0xC1, 0x10, 0x18, 0xA7, 0x24, 0x9B, 0xAE } };
++
++  Status = gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&LoadedImage);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "%a: no LoadedImage\n", __FUNCTION__));
++    return;
++  }
++
++  Status = gBS->HandleProtocol (LoadedImage->DeviceHandle, &gEfiFirmwareVolume2ProtocolGuid, (VOID **)&FvProtocol);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "%a: no FV2\n", __FUNCTION__));
++    return;
++  }
++
++  Status = FvProtocol->ReadSection (FvProtocol, &DoomFileGuid, EFI_SECTION_PE32, 0, &Buffer, &BufferSize, &AuthenticationStatus);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "%a: DOOM PE32 section not found\n", __FUNCTION__));
++    return;
++  }
++
++  EfiInitializeFwVolDevicepathNode (&FileNode, &DoomFileGuid);
++  DevicePath = AppendDevicePathNode (DevicePathFromHandle (LoadedImage->DeviceHandle), (EFI_DEVICE_PATH_PROTOCOL *)&FileNode);
++  if (DevicePath == NULL) {
++    FreePool (Buffer);
++    return;
++  }
++
++  Status = gBS->LoadImage (FALSE, gImageHandle, DevicePath, Buffer, BufferSize, &ImageHandle);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "%a: LoadImage DOOM = %r\n", __FUNCTION__, Status));
++    FreePool (DevicePath);
++    FreePool (Buffer);
++    return;
++  }
++
++  {
++    EFI_LOADED_IMAGE_PROTOCOL *DoomLoadedImage;
++    Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&DoomLoadedImage);
++    if (!EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_INFO, "%a: DOOM loaded at 0x%lx, size 0x%lx\n", __FUNCTION__,
++        DoomLoadedImage->ImageBase, DoomLoadedImage->ImageSize));
++    }
++  }
++  DEBUG ((EFI_D_INFO, "%a: Launching DOOM...\n", __FUNCTION__));
++  gBS->StartImage (ImageHandle, NULL, NULL);
++
++  FreePool (DevicePath);
++  FreePool (Buffer);
++}
++
+ VOID
+ EFIAPI
+ PlatformBootManagerAfterConsole ()
+@@ -167,6 +432,12 @@ PlatformBootManagerAfterConsole ()
+     // Create Combo Message
+     CreateComboMessage (ScreenWidth, ScreenHeight);
+   }
++
++  // Try Linux first (\EFI\LINUX\Image), then DOOM: RAM, UFS, FV
++  LaunchLinuxFromUfs ();
++  LaunchDoomFromRam ();
++  LaunchDoomFromUfs ();
++  LaunchDoomIfPresent ();
+ }
+ 
+ VOID
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+index 7fb495c..b2c73e4 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -37,6 +37,7 @@
+   BootGraphicsLib
+   DevicePathLib
+   PrintLib
++  BaseMemoryLib
+ 
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+@@ -51,3 +52,7 @@
+ [Protocols]
+   gKeypadDeviceProtocolGuid
+   gEfiSimpleTextInputExProtocolGuid
++  gEfiSimpleFileSystemProtocolGuid
++
++[Guids]
++  gEfiFileInfoGuid
