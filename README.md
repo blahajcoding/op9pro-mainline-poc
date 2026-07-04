@@ -104,6 +104,137 @@ Honest list — this is a PoC:
 - **Touch doesn't rotate** — touch coordinates aren't transformed with the display orientation in Phosh.
 - No DSI panel driver yet (display is the UEFI framebuffer via simpledrm), no hardware backlight control, no modem/wifi/bluetooth bring-up.
 
+## Testing
+
+> **⚠️ WARNING**: The following instructions will erase all your data, and potentially put your device at getting risk of being bricked. Please do not come to me crying saying that your device got bricked because of this.
+
+How our method of flashing works is that the core Android boot/system partitions are never touched — the bootloader is loaded only through `fastboot boot uefi.img` (never flashed), so Android stays recoverable via fastboot/EDL. The damage is minimal. **However**, we overwrite `userdata`, so your Android user data *will* be erased.
+
+### Prerequisites
+
+You'll need the following:
+
+- An unlocked bootloader (obviously)
+- Your own build of Mu-Silicium (refer to [`uefi/README.md`](uefi/README.md) for build guidance)
+- The following tools:
+	* `android-tools`
+	* `mtools`
+	* `ssh` (available as OpenSSH)
+	* `pmbootstrap` (if you're building your own rootfs)
+
+### Building
+We'll use `pmbootstrap` to build the image. Start off with `pmbootstrap init`. Select the following:
+
+- Channel: edge
+- Vendor: oneplus
+- Device codename: lemonadep
+- User interface: gnome-mobile (or choose console, then install phosh later)
+- Install systemd?: Default
+
+Considering that the device is archived and in the testing repo, we need to build all the packages from scratch. This will build a kernel, but we'll be using our own in house kernel.
+```bash
+pmbootstrap config build_pkgs_on_install True
+```
+Now, we can run `pmbootstrap install` to build our rootfs. When it's done, we'll get our sparse image in `~/.local/var/pmbootstrap/chroot_native/home/pmos/rootfs/` as `oneplus-lemonadep.img` Considering it's a sparse image, we need to convert into a raw image.
+```bash
+simg2img oneplus-lemonadep.img raw.img 
+```
+Now, let's latch onto the pmos_root image. We can do this via the command `sudo losetup -b 4096 -P -f --show raw.img`. We'll then look at where fdisk says the root image is. Let's say that the image is mounted at /dev/loop0 (which it usually is, if no other loop images have been mounted).
+```bash
+sudo fdisk -l /dev/loop0
+Disk /dev/loop0: 2.34 GiB, 2512388096 bytes, 613376 sectors
+Units: sectors of 1 * 4096 = 4096 bytes
+Sector size (logical/physical): 4096 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+Disklabel type: gpt
+Disk identifier: C2DAC080-5C00-440C-B5BF-34A67B3222A9
+
+Device        Start    End Sectors  Size Type
+/dev/loop0p1   2048 250111  248064  969M EFI System
+/dev/loop0p2 250112 613119  363008  1.4G Linux root (ARM-64)
+
+```
+`/dev/loop0p2` is exactly what we want. Let's use `dd` to extract it.
+```bash
+sudo dd if=/dev/loop0p2 of=pmos-root.ext4 bs=4M
+```
+And we finally have our rootfs.
+
+### Preparing the rootfs
+
+Two things must be injected into the rootfs *before* flashing, or the device boots to nothing you can reach:
+
+1. An **fstab** entry so `/` mounts from the right partition.
+2. The **`usb-gadget-kick.service`** (in [`scripts/`](scripts/)) enabled — it recovers the dwc3 gadget left dirty by UEFI and brings up `usb0` at `172.16.42.1`, which is your only way in over USB.
+
+Do it offline with `debugfs` — no loop-mount, no root filesystem mounted. Run these from the [`scripts/`](scripts/) directory (or pass a full path to `usb-gadget-kick.service`), since `debugfs write` reads the source file from the current directory:
+
+```bash
+# fstab: root on the userdata partition
+debugfs -w -R 'write /dev/stdin /etc/fstab' pmos-root.ext4 <<< '/dev/sda20 / ext4 defaults 0 0'
+
+# drop the service in and enable it (symlink into multi-user.target.wants)
+debugfs -w -R 'write usb-gadget-kick.service /etc/systemd/system/usb-gadget-kick.service' pmos-root.ext4
+debugfs -w -R 'symlink /etc/systemd/system/multi-user.target.wants/usb-gadget-kick.service /etc/systemd/system/usb-gadget-kick.service' pmos-root.ext4
+```
+
+### Flashing
+First, we'll reboot into TWRP via `fastboot boot twrp.img` (`fastboot reboot recovery` if you've installed it). On our computer, we'll run `adb shell`. We'll go through a method that completely avoids partitioning the UFS, and tactically try and find any non-destructive partitions to overwrite. Let's demonstrate. We need to find a partition that's a bit above 250MB, and does absolutely nothing. Well, that's exactly what `opluslog` is. Zero documentation about this on Google, but if you think it's really important, it's obtainable via EDL.
+
+Let's check where `opluslog` is.
+```bash
+ls -l /dev/block/by-name/ | grep opluslog
+lrwxrwxrwx 1 root root 16 1970-03-15 02:45 opluslog -> /dev/block/sda11
+```
+We also need to find out where the userdata partition is - that's the PostmarketOS partition.
+```bash
+ls -l /dev/block/by-name/ | grep userdata
+lrwxrwxrwx 1 root root 16 1970-03-15 02:45 userdata -> /dev/block/sda20
+```
+`sda11` will be where the EFI system partition will be, that holds the kernel and the EFI image holds the stub to boot Linux. `sda20` will be where our rootfs will be, **but remember the flashing over this will destroy our Android userdata.**
+
+We'll be using `dd` through `adb exec-in`, to avoid unnecessary data transfers, and write directly to the partition. But first, we'll create the ESP image, that contains our modified kernel, and the device tree for our phone. We'll run the following on your computer:
+```bash
+# Create a 200MB partition, so it fits into the opluslog partition
+dd if=/dev/zero of=esp.img bs=1M count=200
+# Format the partition as FAT16, and match the logical sectors that our UFS wants
+mkfs.vfat -F 16 -S 4096 esp.img
+# Prepare our image
+mmd   -i esp.img ::/EFI ::/EFI/LINUX
+mcopy -o -i esp.img _linux/arch/arm64/boot/Image ::/EFI/LINUX/Image
+mcopy -o -i esp.img lemonadep.dtb ::/EFI/LINUX/lemonadep.dtb
+```
+And if you ever recompile the kernel:
+```bash
+mcopy -o -i esp.img _linux/arch/arm64/boot/Image ::/EFI/LINUX/Image
+```
+Now, let's go back into `adb shell` and flash our images. Before, we checked that our ESP partition would be at `/dev/sda11` (`opluslog`), and our userdata partition would be at `/dev/sda20`. **Use the exact nodes your own `by-name` lookup returned — the numbers below are this device's and are not guaranteed to match yours.**
+```bash
+adb exec-in 'dd of=/dev/block/sda11 bs=4M conv=fsync' < esp.img        # ESP    -> opluslog
+adb exec-in 'dd of=/dev/block/sda20 bs=4M conv=fsync' < pmos-root.ext4  # rootfs -> userdata
+```
+And just to be sure, let's verify the ESP write (first 200 MB) matches:
+```bash
+adb shell 'dd if=/dev/block/sda11 bs=4096 count=51200 | md5sum'
+head -c $((4096*51200)) esp.img | md5sum
+```
+Both md5s must be identical. (To verify the rootfs too, read back `count = ceil(rootfs_size / 4096)` blocks from `sda20` and compare against `pmos-root.ext4`.)
+
+### Booting
+
+Nothing was flashed — we boot the UEFI image from RAM each time:
+```bash
+fastboot boot Mu-lemonadep.img
+```
+UEFI loads the kernel from the ESP, hands off to postmarketOS, and `usb-gadget-kick.service` brings up the link. SSH in:
+```bash
+ssh venus@172.16.42.1        # default pmOS password
+```
+First boot only — grow the root filesystem to fill the whole partition:
+```bash
+sudo resize2fs /dev/sda20
+```
+
 ## Credits & licensing
 
 Kernel patches are derivatives of the Linux kernel and carry its **GPL-2.0** license. Built on the [sm8350-mainline](https://github.com/sm8350-mainline) device tree and the postmarketOS userspace. UEFI side is [Project-Silicium/Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium).
