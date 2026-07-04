@@ -1,6 +1,6 @@
 # 🐧 OnePlus 9 Pro - booting mainline Linux on Mu-Silicium
 
-Running **mainline Linux 6.7-rc3** on the OnePlus 9 Pro (`lemonadep`, Qualcomm SM8350 / Snapdragon 888), booted via a [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI port that was modified to boot with Mu-Silicium, with a **Phosh** desktop, a **working touchscreen**, and **Adreno 660 3D acceleration** — no Android userspace anywhere in the stack.
+Running **mainline Linux 6.7-rc3** on the OnePlus 9 Pro (`lemonadep`, Qualcomm SM8350 / Snapdragon 888), booted via a [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI port that was modified to boot Linux, with a **Phosh** desktop, a **working touchscreen**, and **Adreno 660 3D acceleration** — no Android userspace anywhere in the stack.
 
 This repo is the *portable* part of that work: the kernel patches and the phone-side helper scripts. It deliberately contains **no proprietary firmware, bootloader images, or vendor blobs** — only original code.
 
